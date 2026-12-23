@@ -82,7 +82,7 @@ docker compose exec db mysql -ubloom -pbloom bloom
 docker compose exec db mysql -ubloom -pbloom b2_sales
 
 # Run an SQL file against the B2 database
-docker compose exec -T db mysql -ubloom -pbloom --table b2_sales < b2/query.sql
+docker compose exec -T db mysql -ubloom -pbloom --default-character-set=utf8mb4 --table b2_sales < b2/query.sql
 
 # Shell inside the PHP container
 docker compose exec app bash
@@ -115,6 +115,7 @@ After changing `.env`, run `docker compose up -d` again.
 ├── .env.example
 ├── answers.md            # explanations and checks for Part B
 ├── b1/                   # B1: payment_transaction migration, webhook controller, checks
+├── b2/                   # B2: report query, EXPLAIN benchmark script
 ├── docker/
 │   ├── php/              # Dockerfile, Apache vhost, php.ini, entrypoint
 │   └── mysql/init/       # SQL run on the first DB start (creates b2_sales)

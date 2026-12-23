@@ -131,3 +131,124 @@ docker compose exec db mysql -ubloom -pbloom bloom -e "SELECT number,status,paid
 ```
 
 To compute a signature for your own body: `printf '%s' 'T-10001|B-000123|14999000|paid' | openssl dgst -sha256 -hmac test-secret-123`
+
+---
+
+## B2. SQL: sales report and indexes
+
+| File | What |
+|---|---|
+| [b2/query.sql](b2/query.sql) | the report query |
+| [b2/explain_bench.sql](b2/explain_bench.sql) | EXPLAIN before/after indexes on 1M orders / 4M items (reproducible) |
+
+The task's schema and data are loaded automatically into the `b2_sales` database (see [docker/mysql/init/01-b2-sales.sql](docker/mysql/init/01-b2-sales.sql)).
+
+### 1. Query
+
+```sql
+SELECT
+    p.id                         AS product_id,
+    p.name                       AS product_name,
+    COALESCE(s.sold_qty, 0)      AS sold_qty,
+    COALESCE(s.revenue, 0)       AS revenue,
+    COALESCE(s.orders_count, 0)  AS orders_count
+FROM products AS p
+LEFT JOIN (
+    SELECT
+        oi.product_id,
+        SUM(oi.qty)                 AS sold_qty,
+        SUM(oi.qty * oi.price)      AS revenue,
+        COUNT(DISTINCT oi.order_id) AS orders_count
+    FROM orders AS o
+    JOIN order_items AS oi ON oi.order_id = o.id
+    WHERE o.status = 'paid'
+      AND o.created_at >= '2026-11-01 00:00:00'
+      AND o.created_at <  '2026-12-01 00:00:00'
+    GROUP BY oi.product_id
+) AS s ON s.product_id = p.id
+ORDER BY revenue DESC, product_name ASC;
+```
+
+Key points:
+- **Half-open range `[2026-11-01, 2026-12-01)`.** It includes order 104 (`2026-11-30 23:59:59`) and excludes order 105 (`2026-12-01 00:00:00`). `BETWEEN '2026-11-01' AND '2026-11-30'` would lose order 104: it means `<= 2026-11-30 00:00:00`.
+- **All products, including those with no sales.** Sales are aggregated in a derived table first, then `products LEFT JOIN` that table, and `COALESCE` turns the missing values into 0.
+  The classic mistake is `products LEFT JOIN order_items LEFT JOIN orders ... WHERE o.status = 'paid'`. The `WHERE` turns the LEFT JOIN into an inner join, and the products with no sales disappear. If the filter moves into the `ON` clause instead, items from unpaid orders get counted.
+- **`COUNT(DISTINCT oi.order_id)`.** One product can appear in one order in several rows, so a plain count could overcount orders.
+- **No float anywhere.** `qty * price` is integer arithmetic (64-bit), and `SUM` returns `DECIMAL`.
+
+### 2. Result on the task data
+
+```
++------------+--------------------+----------+---------+--------------+
+| product_id | product_name       | sold_qty | revenue | orders_count |
++------------+--------------------+----------+---------+--------------+
+|          1 | Шампунь 250 мл     |        4 |  180000 |            3 |
+|          3 | Тушь для ресниц    |        1 |  120000 |            1 |
+|          2 | Крем для рук 50 мл |        4 |  114000 |            2 |
+|          4 | Маска для лица     |        0 |       0 |            0 |
++------------+--------------------+----------+---------+--------------+
+```
+
+Checked by hand:
+- **Counted:** paid November orders 101, 102 and 104.
+- **Not counted:** 103 (canceled), 105 (paid but created 1 December), 106 (new) and 107 (October).
+- **Shampoo:** 2×45 000 (101) + 1×45 000 (102) + 1×45 000 (104) = 180 000, 4 units, 3 orders.
+- **Hand cream:** 1×30 000 (101) + 3×28 000 (104) = 114 000. The price differs between orders, which is why the price stored in `order_items` is used, not a current price.
+- **Mascara:** 1×120 000 (102). Order 103 (5 units) is canceled, and 107 is October.
+- **Face mask:** only in orders 105 (December) and 106 (new), so all zeros.
+
+Run: `docker compose exec -T db mysql -ubloom -pbloom --default-character-set=utf8mb4 --table b2_sales < b2/query.sql`
+
+### 3. Indexes for 5M orders / 20M order_items
+
+```sql
+CREATE INDEX idx_orders_status_created     ON orders      (status, created_at);
+CREATE INDEX idx_order_items_order_product ON order_items (order_id, product_id, qty, price);
+```
+
+**`orders (status, created_at)`**
+- The equality column (`status = 'paid'`) comes first and the range column (`created_at`) second. With that order MySQL reads one contiguous slice of the index: just the paid orders of November.
+- The reverse order `(created_at, status)` would read every November order and filter `status` row by row.
+- InnoDB appends the primary key `id` to every secondary index, so the index already contains `o.id` for the join. That makes it **covering**: the table itself is never read.
+
+**`order_items (order_id, product_id, qty, price)`**
+- The `order_id` prefix is what is missing now. Without it, MySQL can't find an order's items and has to scan the whole 20M-row table.
+- `product_id, qty, price` are added so it is also **covering**. The items are read from the index only, with no jump into the clustered index for each of the ~millions of rows.
+- If index size matters more than speed, `(order_id)` alone is the minimum.
+- `products` needs nothing: its primary key is enough, and it is a small table read in full.
+
+**EXPLAIN before → after.** I measured both instead of guessing. [b2/explain_bench.sql](b2/explain_bench.sql) builds 1M orders over 2 years (~80% paid) and 4M items, which is 1/5 of the given size.
+
+Before (primary keys only):
+```
+| table      | type   | key         | rows    | Extra                           |
+| p          | ALL    | NULL        |    1000 | Using temporary; Using filesort |
+| <derived2> | ref    | <auto_key0> |     199 |                                 |
+| oi         | ALL    | NULL        | 3990155 | Using filesort                  |
+| o          | eq_ref | PRIMARY     |       1 | Using where   (filtered 5.00)   |
+```
+- **`order_items`:** full scan of **all** items (`type = ALL`, `key = NULL`, `rows ≈ 4M`).
+- **`orders`:** found by `PRIMARY` **4 million times**, once per item. Only ~3% of those lookups survive the `status` and date filter.
+- **Time (EXPLAIN ANALYZE):** **~77 s**. At 20M items it would be around 5× longer.
+
+After:
+```
+| table      | type  | key                           | key_len | rows  | Extra                                   |
+| p          | ALL   | NULL                          |         |  1000 | Using temporary; Using filesort         |
+| <derived2> | ref   | <auto_key0>                   |         |   245 |                                         |
+| o          | range | idx_orders_status_created     | 71      | 61502 | Using where; Using index; Using temp... |
+| oi         | ref   | idx_order_items_order_product | 4       |     3 | Using index                             |
+```
+- **The join order flipped.** MySQL now starts from `orders` with `type = range` over the new index: only the paid November orders (estimated 61 502, actually 32 877).
+- **`key_len = 71`.** That is `status` (16×4+2 = 66) + `created_at` (5): both columns are used.
+- **`order_items`:** `type = ref`, ~4 rows per order, `Using index` (covering).
+- **Time:** **~0.19 s**, about 400× faster. The work now grows with the number of orders in the month, not with the size of the whole table.
+- **What doesn't change:** `products` stays `ALL` (1 000 rows), and `Using temporary; Using filesort` on the final sort remains. That one is unavoidable, since revenue is computed. It sorts only as many rows as there are products, so it costs nothing.
+
+### 4. Why not `WHERE MONTH(o.created_at) = 11`
+
+1. **It ignores the year.** It counts November of every year. On the benchmark data it returned **65 754** paid orders instead of **32 877**: November 2025 was added to the "November 2026" report. Adding `AND YEAR(created_at) = 2026` fixes the logic but not reason 2.
+2. **It kills the index on `created_at`.** A function applied to a column hides the column's values from the index, so MySQL can't do a range scan. It has to compute `MONTH()` for every row.
+   Measured with the same index: `type = ref`, `key_len = 66` (only `status` is used, `created_at` isn't), and `rows ≈ 392 000`, that is all paid orders of all time. The half-open range reads ~61 000 (estimate) / 32 877 (actual).
+
+The rule: compare the bare column with a range, `created_at >= :from AND created_at < :to`. The same applies to `DATE(created_at) = ...` and `YEAR(created_at) = ...`.
