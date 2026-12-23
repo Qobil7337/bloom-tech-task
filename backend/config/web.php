@@ -8,6 +8,13 @@ return [
     'basePath' => dirname(__DIR__),
     'timeZone' => 'Asia/Tashkent',
     'bootstrap' => ['log'],
+    'aliases' => [
+        // Task deliverables live outside the app folder (b1/ in the repo root).
+        '@b1' => dirname(__DIR__, 2) . '/b1',
+    ],
+    'controllerMap' => [
+        'payment' => b1\controllers\PaymentController::class,
+    ],
     'components' => [
         'request' => [
             // JSON API without cookie sessions: no CSRF / cookie validation needed.
@@ -26,6 +33,7 @@ return [
             'rules' => [
                 'GET /' => 'site/index',
                 'GET health' => 'site/health',
+                'POST payment/webhook' => 'payment/webhook',
             ],
         ],
         'cache' => [

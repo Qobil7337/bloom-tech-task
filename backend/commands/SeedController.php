@@ -49,6 +49,14 @@ class SeedController extends Controller
         $db = Yii::$app->db;
 
         $db->transaction(function () use ($db) {
+            // Payments recorded for demo orders (table exists once the B1 migration is applied).
+            if ($db->getTableSchema('payment_transaction', true) !== null) {
+                $db->createCommand(
+                    'DELETE pt FROM payment_transaction pt JOIN orders o ON o.id = pt.order_id
+                     WHERE o.number IN (' . implode(',', array_map([$db, 'quoteValue'], array_keys(self::ORDERS))) . ')'
+                )->execute();
+            }
+
             foreach (self::ORDERS as $number => [$total, $status]) {
                 $db->createCommand()->update('orders', [
                     'total_tiyin' => $total,

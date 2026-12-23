@@ -9,10 +9,13 @@ return [
     'timeZone' => 'Asia/Tashkent',
     'controllerNamespace' => 'app\commands',
     'bootstrap' => ['log'],
+    'aliases' => [
+        '@b1' => dirname(__DIR__, 2) . '/b1',
+    ],
     'controllerMap' => [
         'migrate' => [
             'class' => yii\console\controllers\MigrateController::class,
-            'migrationPath' => ['@app/migrations'],
+            'migrationPath' => ['@app/migrations', '@b1/migrations'],
         ],
     ],
     'components' => [

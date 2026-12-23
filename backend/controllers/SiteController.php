@@ -11,7 +11,7 @@ class SiteController extends Controller
     {
         return [
             'app' => Yii::$app->id,
-            'endpoints' => ['GET /health'],
+            'endpoints' => ['GET /health', 'POST /payment/webhook'],
         ];
     }
 

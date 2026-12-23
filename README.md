@@ -113,10 +113,12 @@ After changing `.env`, run `docker compose up -d` again.
 .
 ├── docker-compose.yml
 ├── .env.example
+├── answers.md            # explanations and checks for Part B
+├── b1/                   # B1: payment_transaction migration, webhook controller, checks
 ├── docker/
 │   ├── php/              # Dockerfile, Apache vhost, php.ini, entrypoint
 │   └── mysql/init/       # SQL run on the first DB start (creates b2_sales)
-└── backend/              # Yii2 application
+└── backend/              # Yii2 application (loads b1/ via the @b1 alias)
     ├── config/           # web.php, console.php, db.php, params.php
     ├── controllers/      # HTTP controllers
     ├── commands/         # console commands (seed)
