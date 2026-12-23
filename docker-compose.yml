@@ -1,0 +1,57 @@
+name: bloom-tech-task
+
+services:
+  # PHP 8.3 + Apache + Yii2 backend
+  app:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    ports:
+      - "${APP_PORT:-8080}:80"
+    environment:
+      YII_ENV: ${YII_ENV:-dev}
+      YII_DEBUG: ${YII_DEBUG:-1}
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-bloom}
+      DB_USER: ${DB_USER:-bloom}
+      DB_PASSWORD: ${DB_PASSWORD:-bloom}
+      # Demo Pay webhook signing secret: read from the environment, never hard-coded.
+      DEMO_PAY_SECRET: ${DEMO_PAY_SECRET:-test-secret-123}
+      TZ: Asia/Tashkent
+    volumes:
+      - ./:/app                     # live code: edit on the host, see changes at once
+      - vendor:/app/backend/vendor  # composer packages stay inside Docker (fast on Windows/macOS)
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # MySQL 8.4 LTS
+  db:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${DB_NAME:-bloom}
+      MYSQL_USER: ${DB_USER:-bloom}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-bloom}
+      TZ: Asia/Tashkent
+    ports:
+      - "${DB_HOST_PORT:-3307}:3306"
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  vendor:
