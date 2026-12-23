@@ -2,3 +2,5 @@
 backend/vendor/
 .idea/
 .vscode/
+b3/node_modules/
+b3/dist/

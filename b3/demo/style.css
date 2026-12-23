@@ -1,0 +1,5 @@
+/* Only loads Tailwind for the demo page. ProductCard.vue itself has no CSS of its own. */
+@import 'tailwindcss';
+
+@source '../ProductCard.vue';
+@source './App.vue';

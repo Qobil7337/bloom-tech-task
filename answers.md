@@ -252,3 +252,32 @@ After:
    Measured with the same index: `type = ref`, `key_len = 66` (only `status` is used, `created_at` isn't), and `rows ≈ 392 000`, that is all paid orders of all time. The half-open range reads ~61 000 (estimate) / 32 877 (actual).
 
 The rule: compare the bare column with a range, `created_at >= :from AND created_at < :to`. The same applies to `DATE(created_at) = ...` and `YEAR(created_at) = ...`.
+
+---
+
+## B3. ProductCard.vue (Vue 3 + Tailwind)
+
+The deliverable is the single file [b3/ProductCard.vue](b3/ProductCard.vue): `<script setup>`, Tailwind classes only, no `<style>`.
+Everything else in `b3/` only exists to check it:
+- [b3/tests/ProductCard.test.js](b3/tests/ProductCard.test.js) holds the tests.
+- `b3/demo/` is a demo page.
+- `package.json` and `vite.config.js` run them.
+
+How each requirement is met:
+
+| # | Requirement | How |
+|---|---|---|
+| 1 | Image, brand, name | `<img :alt="product.name">`, brand above the name |
+| 2 | Volume buttons, selected highlighted, `stock = 0` not selectable and visible | Real `<button>`s with `aria-pressed`. Out of stock: `disabled`, dashed grey border, crossed-out text, tooltip "Нет в наличии". `select()` also ignores unavailable variants |
+| 3 | On open: first volume in stock; new product: choose again | `watch(() => product.id, …, { immediate: true })` picks the first variant with `stock > 0`. The `selected` computed also falls back to the first available variant if the chosen one sells out after a data refresh |
+| 4 | `45 000 сум`, old price crossed out, discount rounded | The formatter adds non-breaking spaces by hand (not `Intl`), so SSR and the browser render the same string. `<s>` holds the old price, shown only if `oldPrice > price`. Discount = `Math.round((old − price) / old × 100)`: 100 мл → `−13%` |
+| 5 | "В корзину" emits `add-to-cart` `{ productId, variantId, qty: 1 }`; nothing in stock means disabled, "Нет в наличии" | `emit('add-to-cart', …)` for the selected variant. With no variant in stock, `selected` is `null`: the button is `disabled` with that text, and the price of the first variant is still shown |
+| 6 | Full width on phone, ≤ ~380 px on large screens | `w-full sm:max-w-[380px]` |
+| – | `product` is never modified | The selection lives in a local `ref`. A test mounts the card with a deep-frozen product |
+
+**Checks.** `docker compose run --rm b3 sh -c "npm ci && npm test"` runs **14 tests, all passing**. They cover every point above, using the example product from the task.
+- To make sure the tests really catch mistakes, I broke the component on purpose three ways. Each broken version made tests fail:
+  - selecting the first variant regardless of stock: 3 tests failed
+  - `Math.floor` instead of `Math.round` for the discount: 1 test failed
+  - not choosing again when the product changes: 1 test failed
+- The demo page (`docker compose --profile b3 up -d b3`, http://localhost:5173) switches between 3 products and logs the `add-to-cart` events. One product has the first volume out of stock, one has everything out of stock. I checked the layout at 320 px, 390 px and 1280 px widths.

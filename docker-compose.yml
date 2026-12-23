@@ -52,6 +52,21 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  # B3: Vue 3 + Tailwind demo page and tests for ProductCard.vue.
+  # Not started by default:  docker compose --profile b3 up -d b3   ->  http://localhost:5173
+  # Tests:                   docker compose run --rm b3 sh -c "npm ci && npm test"
+  b3:
+    image: node:22-alpine
+    profiles: ["b3"]
+    working_dir: /app/b3
+    command: sh -c "npm ci && npm run dev"
+    ports:
+      - "${B3_PORT:-5173}:5173"
+    volumes:
+      - ./b3:/app/b3
+      - b3-node-modules:/app/b3/node_modules
+
 volumes:
   db-data:
   vendor:
+  b3-node-modules:

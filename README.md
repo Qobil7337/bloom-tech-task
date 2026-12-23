@@ -88,6 +88,21 @@ docker compose exec -T db mysql -ubloom -pbloom --default-character-set=utf8mb4 
 docker compose exec app bash
 ```
 
+### B3: ProductCard.vue (Vue 3 + Tailwind)
+
+The B3 service runs on Node 22 in Docker. It is not started by a plain `docker compose up`.
+
+```bash
+# Demo page: http://localhost:5173
+docker compose --profile b3 up -d b3
+
+# Tests (Vitest)
+docker compose run --rm b3 sh -c "npm ci && npm test"
+
+# Stop the demo
+docker compose --profile b3 stop b3
+```
+
 ## Configuration
 
 All settings have defaults in `docker-compose.yml`, so nothing has to be configured.
@@ -104,6 +119,7 @@ cp .env.example .env
 | `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `bloom` | app database and user |
 | `DB_ROOT_PASSWORD` | `root` | MySQL root password |
 | `DEMO_PAY_SECRET` | `test-secret-123` | Demo Pay webhook signing secret (read by the app from `Yii::$app->params['demoPay']['secret']`) |
+| `B3_PORT` | `5173` | host port for the B3 demo page |
 
 After changing `.env`, run `docker compose up -d` again.
 
@@ -116,6 +132,7 @@ After changing `.env`, run `docker compose up -d` again.
 ├── answers.md            # explanations and checks for Part B
 ├── b1/                   # B1: payment_transaction migration, webhook controller, checks
 ├── b2/                   # B2: report query, EXPLAIN benchmark script
+├── b3/                   # B3: ProductCard.vue + tests and demo page (Vite)
 ├── docker/
 │   ├── php/              # Dockerfile, Apache vhost, php.ini, entrypoint
 │   └── mysql/init/       # SQL run on the first DB start (creates b2_sales)
