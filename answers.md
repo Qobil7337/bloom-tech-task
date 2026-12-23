@@ -281,3 +281,255 @@ How each requirement is met:
   - `Math.floor` instead of `Math.round` for the discount: 1 test failed
   - not choosing again when the product changes: 1 test failed
 - The demo page (`docker compose --profile b3 up -d b3`, http://localhost:5173) switches between 3 products and logs the `add-to-cart` events. One product has the first volume out of stock, one has everything out of stock. I checked the layout at 320 px, 390 px and 1280 px widths.
+
+---
+
+## B4. Review of the AI-generated `OrderController::actionCreate`
+
+Line numbers follow the task's images (lines 1–65). 12 serious problems, most dangerous first:
+
+| # | Lines | Area | Problem |
+|---|---|---|---|
+| 1 | 22–24 | security | SQL injection through `promo` |
+| 2 | 39–40, 43 | money / security | price and quantity are taken from the request |
+| 3 | 15 | security | live SMS API key hard-coded in the source |
+| 4 | 59–61 | security / money | the phone is glued into the SMS URL unencoded: anyone can send any SMS at our expense |
+| 5 | 20 | security | the whole request, with phone and address, is written to the log |
+| 6 | 26–57 | integrity | no transaction, and every `save()` result is ignored |
+| 7 | 45–46 | integrity | stock is decremented by read-modify-write: overselling and lost updates |
+| 8 | 32, 43, 50, 56 | money | money is calculated in `float` |
+| 9 | 34, 38 | speed / integrity | one query per item (N+1); an unknown `product_id` crashes halfway through |
+| 10 | 59–61 | speed / reliability | the SMS is sent synchronously inside the request, with no timeout |
+| 11 | 17–63 | repeats | no protection against a repeated submit: double order, double stock decrement, double SMS |
+| 12 | 22–24, 49–51 | money | the promo code is not checked (active, expiry, limit, percent) and is never marked as used |
+
+The snippets below fit together. I assembled them into one action and checked it with `php -l` on PHP 8.3.
+
+### 1. Lines 22–24: SQL injection
+
+**Danger:** `promo` goes straight into the SQL text. With `' OR '1'='1`, the code returns any promo code. With `UNION SELECT …`, an attacker can read other tables, for example users and password hashes.
+
+**Fix:** bind the value as a parameter (the query builder does this). The validity checks belong here too, see #12.
+
+```php
+$promo = (new \yii\db\Query())
+    ->from('promo_code')
+    ->where(['code' => $code])          // bound as a parameter, never concatenated
+    ->one();
+```
+
+### 2. Lines 39–40, 43: price and quantity from the request
+
+**Danger:**
+- The client sends `"price": 1` and buys anything for 1 sum. The price is also saved into `order_item` as if it were real.
+- `"qty": -5` gives a negative total and *increases* the stock.
+- A missing or non-numeric field means a warning and garbage in the DB.
+
+**Fix:** take the price only from the database, and validate all input, either with a form model or like this:
+
+```php
+$items = [];
+foreach ((array) $request->post('items', []) as $item) {
+    $productId = filter_var($item['product_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $qty = filter_var($item['qty'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 100]]);
+    if ($productId === false || $qty === false) {
+        throw new BadRequestHttpException('Invalid items');
+    }
+    $items[] = ['product_id' => $productId, 'qty' => $qty];
+}
+// ...
+$price = (int) $product->price;   // from the DB, the client's "price" is ignored
+```
+
+Also validate `phone` (`/^\+998\d{9}$/`) and `address`.
+
+### 3. Line 15: live API key in the code
+
+**Danger:** the `sk_live_…` key is now in git and in every copy of the repository, including old commits. Anyone with read access can send SMS at our expense, and the key can't be rotated without a deploy.
+
+**Fix:** revoke the key right away and issue a new one, because it should be treated as leaked. Then read it from the environment:
+
+```php
+// config/params.php
+'sms' => ['apiKey' => getenv('SMS_API_KEY')],
+
+// usage
+$apiKey = Yii::$app->params['sms']['apiKey'];
+```
+
+### 4. Lines 59–61: unencoded phone in the SMS URL
+
+**Danger:**
+- `phone` comes from the user and is not encoded. A value like `+998901234567&text=Your card is blocked, call …` replaces the message text, so anyone can send **any text to any number** from the shop's name (phishing), at our expense.
+- Even without that trick, an endpoint that sends an SMS to any number, with no rate limit, can be used for SMS bombing.
+- The key in the query string also ends up in proxy and SMS-provider logs.
+
+**Fix:** build the query with `http_build_query` (or send the key in a header if the provider supports it), validate the phone (#2), and add a rate limit for the endpoint.
+
+```php
+$url = 'https://sms.example.com/send?' . http_build_query([
+    'key'   => Yii::$app->params['sms']['apiKey'],
+    'phone' => $order->phone,                       // already validated
+    'text'  => "Заказ №{$order->id} принят",
+]);
+```
+
+### 5. Line 20: personal data in the log
+
+**Danger:** `json_encode($data)` writes every customer's phone and address to the log, and any future card or comment fields too. Logs are read by many people, copied to monitoring systems and kept for a long time: this is a personal-data leak.
+
+**Fix:** log only the technical facts, after the order is created:
+
+```php
+Yii::info(sprintf('Order created: id=%d items=%d total=%d', $order->id, count($items), $total), 'order');
+```
+
+### 6. Lines 26–57: no transaction, `save()` results ignored
+
+**Danger:**
+- If anything fails halfway (unknown product, DB error, validation), some rows are already written: an order without items, or with half the items, a total of `NULL`, and stock already decremented.
+- `save()` returns `false` on validation errors, and the code doesn't check it. If the order isn't saved, `$order->id` is `null` and items are written with `order_id = NULL`.
+
+**Fix:** one transaction around all the writes, and stop on the first failed save:
+
+```php
+$transaction = Yii::$app->db->beginTransaction();
+try {
+    if (!$order->save()) {
+        throw new BadRequestHttpException('Invalid order data');
+    }
+    // ... items, stock, promo, total: each save() checked the same way
+    $transaction->commit();
+} catch (\Throwable $e) {
+    $transaction->rollBack();
+    throw $e;
+}
+```
+
+### 7. Lines 45–46: stock decrement
+
+**Danger:**
+- Stock isn't checked at all, so it goes negative and the shop sells goods it doesn't have.
+- `stock = stock - qty` is computed in PHP from a value read earlier. Two simultaneous orders both read `stock = 1`, both write `0`, and one sale is lost: the shop sells 2 items while the stock drops by only 1.
+
+**Fix:** one atomic `UPDATE` with the check in `WHERE`, inside the transaction from #6, and look at how many rows changed:
+
+```php
+$updated = Product::updateAllCounters(
+    ['stock' => -$item['qty']],                                        // SET stock = stock - :qty
+    ['and', ['id' => $product->id], ['>=', 'stock', $item['qty']]]     // WHERE id = :id AND stock >= :qty
+);
+if ($updated === 0) {
+    throw new ConflictHttpException("Not enough stock for product {$product->id}");  // -> rollback, 409
+}
+```
+
+### 8. Lines 32, 43, 50, 56: money in float
+
+**Danger:**
+- `0.0`, `$promo['percent'] / 100` and `round($total, 2)` give binary rounding errors, like `114.99999999999999` from question A2. The stored total then differs from the sum of the items by a tiyin, and those mismatches show up in reports and reconciliations.
+- `round(…, 2)` on sums makes no sense: amounts are whole numbers in sum or tiyin.
+
+**Fix:** integers in the smallest unit everywhere, with an explicit rounding rule for the percentage:
+
+```php
+$total = 0;                                              // int
+$total += $price * $item['qty'];                         // int * int
+if ($promo) {
+    $total -= intdiv($total * (int) $promo['percent'], 100);   // discount rounded down: an explicit business rule
+}
+$order->total = $total;                                  // BIGINT column, no round()
+```
+
+### 9. Lines 34, 38: N+1 and unknown product
+
+**Danger:**
+- `Product::findOne()` inside the loop means one query per item, plus a `save()` per product. An order with 50 items makes over 100 queries.
+- If a `product_id` doesn't exist, `findOne` returns `null`, and line 38 crashes with an error after the order is already saved (see #6).
+
+**Fix:** load all products with one query and check each one exists:
+
+```php
+$products = Product::find()
+    ->where(['id' => array_column($items, 'product_id')])
+    ->indexBy('id')
+    ->all();
+
+foreach ($items as $item) {
+    $product = $products[$item['product_id']] ?? throw new BadRequestHttpException('Unknown product');
+    // ...
+}
+```
+
+### 10. Lines 59–61: synchronous SMS without a timeout
+
+**Danger:**
+- `file_get_contents` blocks the request until the SMS provider answers. The default timeout is 60 s. When the provider is slow, every checkout hangs and PHP-FPM workers run out (compare the logs in question C3).
+- If the provider is down, there is a warning or exception *after* the order is created: the client gets an error and orders again (see #11).
+
+**Fix:** send the SMS after the commit, in a queue job (yii2-queue), with a timeout and retries. The order response doesn't wait for it.
+
+```php
+$transaction->commit();
+Yii::$app->queue->push(new SendOrderSmsJob(['orderId' => $order->id]));
+
+// SendOrderSmsJob::execute(): URL from #4, plus
+$context = stream_context_create(['http' => ['timeout' => 5]]);
+if (@file_get_contents($url, false, $context) === false) {
+    throw new \RuntimeException("SMS for order {$order->id} not sent");   // the queue retries the job
+}
+```
+
+### 11. Lines 17–63: no protection against repeats
+
+**Danger:** a double click, a mobile network retry, or a retry after the slow SMS (#10) creates **a second order**. Stock is decremented twice and two SMS are sent. The client sees two orders and may pay twice.
+
+**Fix:**
+- The frontend generates an `Idempotency-Key` (UUID) once per checkout and sends it with every attempt.
+- `orders.idempotency_key` gets a UNIQUE index.
+- A repeat returns the already created order.
+
+```php
+$key = (string) Yii::$app->request->headers->get('Idempotency-Key');
+if ($existing = Order::findOne(['idempotency_key' => $key])) {
+    return $this->asJson(['id' => $existing->id, 'total' => $existing->total]);   // repeat: same answer
+}
+$order->idempotency_key = $key;
+// a parallel duplicate fails on the UNIQUE index -> catch IntegrityException, roll back,
+// and return the order found by the same key
+```
+
+### 12. Lines 22–24, 49–51: promo code not validated
+
+**Danger:**
+- Any code found in the table is applied, even when it's disabled, expired or over its usage limit. A one-time code can be used without limit, because it's never marked as used.
+- `percent = 100` makes the order free, and `percent > 100` makes the total negative.
+
+**Fix** (the `promo_code` schema isn't shown, so the column names are assumed):
+- Check the code is active, not expired and has a valid percent.
+- Take a usage atomically, inside the transaction from #6.
+
+```php
+$promo = (new \yii\db\Query())
+    ->from('promo_code')
+    ->where(['code' => $code, 'is_active' => 1])
+    ->andWhere(['>', 'expires_at', new \yii\db\Expression('NOW()')])
+    ->andWhere(['between', 'percent', 1, 100])
+    ->one();
+if ($promo === false) {
+    throw new BadRequestHttpException('Promo code is not valid');
+}
+$used = Yii::$app->db->createCommand(
+    'UPDATE promo_code SET used_count = used_count + 1 WHERE id = :id AND used_count < usage_limit',
+    [':id' => $promo['id']]
+)->execute();
+if ($used === 0) {
+    throw new BadRequestHttpException('Promo code is no longer valid');
+}
+```
+
+### Smaller issues
+
+- **Lines 52–53:** the magic numbers `500000` and `25000` should be named constants or settings. The business also has to decide whether the threshold applies before or after the promo discount; the code silently applies it after.
+- **Line 19:** there's no input structure check at all. A missing `promo` or `items` gives "Undefined array key" warnings; this is covered by the validation in #2.
+- **Line 63:** `total` is returned as a float from `round()`. After #8 it's an integer.
